@@ -1,0 +1,138 @@
+name: ft_transcendence
+
+include:
+  - ./mon/docker-compose.monitor.yml
+  - ./elk/docker-compose.elk.yml
+  - ./ops/docker-compose.ops.yml
+  - ./nginx/docker-compose.nginx.yml
+
+services:
+  db:
+    image: postgres:16-alpine
+    container_name: db
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER:-postgres}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD}
+      POSTGRES_DB: ${POSTGRES_DB:-transcendence}
+    logging:
+      driver: gelf
+      options:
+        gelf-address: "udp://127.0.0.1:12201"
+        tag: "db"
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-postgres} -d ${POSTGRES_DB:-transcendence}"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 40s
+    networks:
+      - transcendence-net
+
+  mailpit:
+    image: axllent/mailpit:latest
+    container_name: mailpit
+    restart: unless-stopped
+    environment:
+      - MP_WEBROOT=/mailpit
+    logging:
+      driver: gelf
+      options:
+        gelf-address: "udp://127.0.0.1:12201"
+        tag: "mailpit"
+    networks:
+      - transcendence-net
+
+  web:
+    build:
+      context: ./app
+      dockerfile: Dockerfile
+    container_name: web
+    restart: unless-stopped
+    environment:
+      DATABASE_URL: ${DATABASE_URL}
+      JWT_SECRET: ${JWT_SECRET}
+      INTERNAL_API_SECRET: ${INTERNAL_API_SECRET}
+      NODE_ENV: development
+      SMTP_HOST: ${SMTP_HOST:-mailpit}
+      SMTP_PORT: ${SMTP_PORT:-1025}
+      FORTYTWO_CLIENT_ID: ${FORTYTWO_CLIENT_ID}
+      FORTYTWO_CLIENT_SECRET: ${FORTYTWO_CLIENT_SECRET}
+      FORTYTWO_REDIRECT_URI: ${FORTYTWO_REDIRECT_URI:-https://localhost:8443/api/auth/oauth/42/callback}
+      STRIPE_SECRET_KEY: ${STRIPE_SECRET_KEY}
+      NEXT_PUBLIC_APP_URL: ${NEXT_PUBLIC_APP_URL}
+    volumes:
+      - ./app:/app
+      - /app/node_modules
+      - stripe-whsec:/stripe
+    depends_on:
+      db:
+        condition: service_healthy
+      mailpit:
+        condition: service_started
+    healthcheck:
+      test: ["CMD-SHELL", "node -e \"fetch('http://localhost:3000/api/health').then(r => process.exit(r.ok ? 0 : 1)).catch(() => process.exit(1))\""]
+      interval: 15s
+      timeout: 5s
+      retries: 5
+      start_period: 20s
+    networks:
+      - transcendence-net
+
+  stripe:
+    image: stripe/stripe-cli:latest
+    container_name: stripe
+    restart: unless-stopped
+    environment:
+      STRIPE_SECRET_KEY: ${STRIPE_SECRET_KEY}
+    volumes:
+      - ./stripe-cli/entrypoint.sh:/entrypoint.sh:ro
+      - stripe-whsec:/stripe
+    entrypoint: ["/bin/sh", "/entrypoint.sh"]
+    depends_on:
+      - web
+    logging:
+      driver: gelf
+      options:
+        gelf-address: "udp://127.0.0.1:12201"
+        tag: "stripe"
+    networks:
+      - transcendence-net
+
+  ws-server:
+    build:
+      context: ./ws-server
+      dockerfile: Dockerfile
+    container_name: ws-server
+    restart: unless-stopped
+    environment:
+      JWT_SECRET: ${JWT_SECRET}
+      INTERNAL_API_SECRET: ${INTERNAL_API_SECRET}
+      PORT: 3001
+      WEB_URL: http://web:3000
+    volumes:
+      - ./ws-server:/app
+      - /app/node_modules
+    depends_on:
+      db:
+        condition: service_healthy
+      web:
+        condition: service_started
+    healthcheck:
+      test: ["CMD-SHELL", "node -e \"fetch('http://localhost:3001/health').then(r => process.exit(r.ok ? 0 : 1)).catch(() => process.exit(1))\""]
+      interval: 15s
+      timeout: 5s
+      retries: 5
+      start_period: 10s
+    networks:
+      - transcendence-net
+
+volumes:
+  pgdata:
+  stripe-whsec:
+
+networks:
+  transcendence-net:
+    driver: bridge

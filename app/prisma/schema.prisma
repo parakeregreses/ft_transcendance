@@ -1,0 +1,194 @@
+generator client {
+  provider = "prisma-client-js"
+}
+
+datasource db {
+  provider = "postgresql"
+  url      = env("DATABASE_URL")
+}
+
+enum Role {
+  USER
+  MODERATOR
+  ADMIN
+}
+
+enum MonetizationStatus {
+  OFF
+  ACTIVE
+}
+
+// users and auth
+model User {
+  id        Int      @id @default(autoincrement())
+  email     String   @unique
+  username  String   @unique
+  password  String? // hashed, null for oauth users
+  avatarUrl String?  @default("/default-avatar.png")
+  bio       String?
+  createdAt DateTime @default(now())
+  updatedAt DateTime @default(now()) @updatedAt
+
+  // 2fa
+  twoFactorEnabled Boolean @default(false)
+  twoFactorSecret  String?
+
+  // oauth
+  oauthProvider String? // e.g. '42', 'google'
+  oauthId       String? // id returned by the provider
+
+  // social
+  messagesSent           Message[]      @relation("MessagesSent")
+  messagesReceived       Message[]      @relation("MessagesReceived")
+  friendshipsSent        Friendship[]   @relation("FriendshipRequester")
+  friendshipsRecv        Friendship[]   @relation("FriendshipAddressee")
+  notificationsReceived  Notification[] @relation("UserNotifications")
+  notificationsTriggered Notification[] @relation("ActorNotifications")
+
+  // gallery
+  artworks      Artwork[]
+  likes         Like[]
+  comments      Comment[]
+  subscriptions Subscription[] @relation("Subscriber")
+  subscribers   Subscription[] @relation("Subscribee")
+
+  // premium user
+  monetizationStatus     MonetizationStatus @default(OFF)
+  stripeAccountId        String?            @unique
+  stripeChargesEnabled   Boolean            @default(false)
+  stripeDetailsSubmitted Boolean            @default(false)
+
+  // permissions
+  role Role @default(USER)
+
+  // online status
+  isOnline   Boolean  @default(false)
+  lastSeenAt DateTime @default(now())
+
+  // public api keys
+  apiKeys ApiKey[]
+}
+
+model Subscription {
+  id                   Int      @id @default(autoincrement())
+  stripeSubscriptionId String?  @unique
+  createdAt            DateTime @default(now())
+  currentPeriodEnd     DateTime
+  cancelAtPeriodEnd    Boolean  @default(false)
+
+  subscriberId Int
+  subscriber   User @relation("Subscriber", fields: [subscriberId], references: [id], onDelete: Cascade)
+
+  subscribeeId Int
+  subscribee   User @relation("Subscribee", fields: [subscribeeId], references: [id], onDelete: Cascade)
+
+  @@unique([subscriberId, subscribeeId])
+}
+
+// social and messaging
+model Friendship {
+  id        Int      @id @default(autoincrement())
+  status    String   @default("PENDING") // PENDING, ACCEPTED, BLOCKED
+  createdAt DateTime @default(now())
+  updatedAt DateTime @default(now()) @updatedAt
+
+  requesterId Int
+  requester   User @relation("FriendshipRequester", fields: [requesterId], references: [id], onDelete: Cascade)
+
+  addresseeId Int
+  addressee   User @relation("FriendshipAddressee", fields: [addresseeId], references: [id], onDelete: Cascade)
+
+  @@unique([requesterId, addresseeId]) // no duplicate friend requests
+}
+
+model Message {
+  id        Int      @id @default(autoincrement())
+  content   String
+  isRead    Boolean  @default(false)
+  createdAt DateTime @default(now())
+
+  senderId Int
+  sender   User @relation("MessagesSent", fields: [senderId], references: [id], onDelete: Cascade)
+
+  receiverId Int
+  receiver   User @relation("MessagesReceived", fields: [receiverId], references: [id], onDelete: Cascade)
+}
+
+model Notification {
+  id        Int      @id @default(autoincrement())
+  type      String   // FRIEND_REQUEST, COMMENT, LIKE
+  message   String
+  link      String?
+  isRead    Boolean  @default(false)
+  createdAt DateTime @default(now())
+
+  userId Int
+  user   User @relation("UserNotifications", fields: [userId], references: [id], onDelete: Cascade)
+
+  actorId Int?
+  actor   User? @relation("ActorNotifications", fields: [actorId], references: [id], onDelete: SetNull)
+}
+
+// art gallery
+
+model Artwork {
+  id          Int      @id @default(autoincrement())
+  title       String
+  description String?
+  imageUrl    String // path or url of the uploaded image or canvas export
+  createdAt   DateTime @default(now())
+  updatedAt   DateTime @default(now()) @updatedAt
+  isPremium   Boolean  @default(false)
+
+  authorId Int
+  author   User @relation(fields: [authorId], references: [id], onDelete: Cascade)
+
+  likes    Like[]
+  comments Comment[]
+}
+
+model Like {
+  id        Int      @id @default(autoincrement())
+  createdAt DateTime @default(now())
+
+  userId Int
+  user   User @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  artworkId Int
+  artwork   Artwork @relation(fields: [artworkId], references: [id], onDelete: Cascade)
+
+  @@unique([userId, artworkId]) // one like per user per artwork
+}
+
+model Comment {
+  id        Int      @id @default(autoincrement())
+  content   String
+  createdAt DateTime @default(now())
+
+  userId Int
+  user   User @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  artworkId Int
+  artwork   Artwork @relation(fields: [artworkId], references: [id], onDelete: Cascade)
+}
+
+// collaborative canvas (not used yet)
+// model CanvasRoom {
+//   id          String   @id @default(uuid())
+//   title       String   @default("Untitled Canvas")
+//   snapshot    String?  // serialized strokes or data url
+//   createdAt   DateTime @default(now())
+//   updatedAt   DateTime @updatedAt
+// }
+
+// public api
+model ApiKey {
+  id         Int       @id @default(autoincrement())
+  key        String    @unique // random token, e.g. ft_live_...
+  name       String // label, e.g. "My Bot"
+  createdAt  DateTime  @default(now())
+  lastUsedAt DateTime?
+
+  userId Int
+  user   User @relation(fields: [userId], references: [id], onDelete: Cascade)
+}

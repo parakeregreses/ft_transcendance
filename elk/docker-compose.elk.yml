@@ -1,0 +1,199 @@
+services:
+  elk-setup:
+    image: docker.elastic.co/elasticsearch/elasticsearch:${ELK_VERSION}
+    container_name: elk-setup
+    user: "0"
+    volumes:
+      - elk_certs:/usr/share/elasticsearch/config/certs
+    command: >
+      bash -c '
+        if [ ! -f config/certs/ca/ca.crt ]; then
+          echo "Création de la CA...";
+          bin/elasticsearch-certutil ca --silent --pem -out config/certs/ca.zip;
+          unzip -q config/certs/ca.zip -d config/certs;
+        fi;
+        if [ ! -f config/certs/elasticsearch/elasticsearch.crt ]; then
+          echo "Création des certificats Elasticsearch et Kibana...";
+          cat <<EOF > config/certs/instances.yml
+      instances:
+        - name: elasticsearch
+          dns:
+            - elasticsearch
+            - localhost
+          ip:
+            - 127.0.0.1
+        - name: kibana
+          dns:
+            - kibana
+            - localhost
+          ip:
+            - 127.0.0.1
+      EOF
+          bin/elasticsearch-certutil cert --silent --pem --in config/certs/instances.yml -out config/certs/certs.zip --ca-cert config/certs/ca/ca.crt --ca-key config/certs/ca/ca.key;
+          unzip -q config/certs/certs.zip -d config/certs;
+        fi;
+        chown -R 1000:0 config/certs;
+        chmod -R u+rwX,g+rX,o-rwx config/certs;
+        echo "Certificats prêts.";
+      '
+    networks:
+      - transcendence-net
+
+  elasticsearch:
+    image: docker.elastic.co/elasticsearch/elasticsearch:${ELK_VERSION}
+    container_name: elasticsearch
+    restart: unless-stopped
+    depends_on:
+      elk-setup:
+        condition: service_completed_successfully
+    environment:
+      - node.name=elasticsearch
+      - cluster.name=transcendence-elk
+      - discovery.type=single-node
+      - ELASTIC_PASSWORD=${ELASTIC_PW}
+      - ES_JAVA_OPTS=-Xms512m -Xmx512m
+      - cluster.routing.allocation.disk.threshold_enabled=false
+      - xpack.security.enabled=true
+      - xpack.security.http.ssl.enabled=true
+      - xpack.security.http.ssl.key=certs/elasticsearch/elasticsearch.key
+      - xpack.security.http.ssl.certificate=certs/elasticsearch/elasticsearch.crt
+      - xpack.security.http.ssl.certificate_authorities=certs/ca/ca.crt
+      - xpack.security.transport.ssl.enabled=true
+      - xpack.security.transport.ssl.key=certs/elasticsearch/elasticsearch.key
+      - xpack.security.transport.ssl.certificate=certs/elasticsearch/elasticsearch.crt
+      - xpack.security.transport.ssl.certificate_authorities=certs/ca/ca.crt
+    volumes:
+      - elk_certs:/usr/share/elasticsearch/config/certs:ro
+      - es_data:/usr/share/elasticsearch/data
+    healthcheck:
+      test: ["CMD-SHELL", "curl -s --cacert /usr/share/elasticsearch/config/certs/ca/ca.crt https://localhost:9200 | grep -q 'missing authentication credentials'"]
+      interval: 10s
+      timeout: 10s
+      retries: 30
+    networks:
+      - transcendence-net
+
+  elk-init-kibana:
+    image: docker.elastic.co/elasticsearch/elasticsearch:${ELK_VERSION}
+    container_name: elk-init-kibana
+    depends_on:
+      elasticsearch:
+        condition: service_healthy
+    environment:
+      - ELASTIC_PASSWORD=${ELASTIC_PW}
+      - KIBANA_PASSWORD=${KIBANA_PW}
+    volumes:
+      - elk_certs:/usr/share/elasticsearch/config/certs:ro
+    command: |
+      bash -ec '
+        echo "Configuring the kibana_system password..."
+        until curl -sS --fail --cacert /usr/share/elasticsearch/config/certs/ca/ca.crt \
+          -u "elastic:${ELASTIC_PW}" \
+          -X POST "https://elasticsearch:9200/_security/user/kibana_system/_password" \
+          -H "Content-Type: application/json" \
+          -d "{\"password\":\"${KIBANA_PW}\"}" ; do
+          echo "Elasticsearch not ready (503), next try in 3s..."
+          sleep 3
+        done
+        echo ""
+        echo "Configuring ILM policy..."
+        curl -sS --fail --retry 5 --retry-delay 5 --cacert /usr/share/elasticsearch/config/certs/ca/ca.crt \
+          -u "elastic:${ELASTIC_PW}" \
+          -X PUT "https://elasticsearch:9200/_ilm/policy/transcendence-logs-policy" \
+          -H "Content-Type: application/json" \
+          -d "{\"policy\":{\"phases\":{\"hot\":{\"min_age\":\"0ms\",\"actions\":{}},\"warm\":{\"min_age\":\"1d\",\"actions\":{\"readonly\":{}}},\"delete\":{\"min_age\":\"7d\",\"actions\":{\"delete\":{}}}}}}"
+        echo ""
+        echo "Configuring the Index Template"
+        curl -sS --fail --retry 5 --retry-delay 5 --cacert /usr/share/elasticsearch/config/certs/ca/ca.crt \
+          -u "elastic:${ELASTIC_PW}" \
+          -X PUT "https://elasticsearch:9200/_index_template/transcendence-logs-template" \
+          -H "Content-Type: application/json" \
+          -d "{\"index_patterns\":[\"transcendence-logs-*\"],\"template\":{\"settings\":{\"number_of_shards\":1,\"number_of_replicas\":0,\"index.lifecycle.name\":\"transcendence-logs-policy\"}}}"
+        echo ""
+        echo "kibana_system, ILM policy and template ready."
+      '
+    networks:
+      - transcendence-net
+
+  kibana:
+    image: docker.elastic.co/kibana/kibana:${ELK_VERSION}
+    container_name: kibana
+    restart: unless-stopped
+    depends_on:
+      elk-init-kibana:
+        condition: service_completed_successfully
+    environment:
+      - ELASTICSEARCH_HOSTS=https://elasticsearch:9200
+      - ELASTICSEARCH_USERNAME=kibana_system
+      - ELASTICSEARCH_PASSWORD=${KIBANA_PW}
+      - ELASTICSEARCH_SSL_CERTIFICATEAUTHORITIES=/usr/share/kibana/config/certs/ca/ca.crt
+      - SERVER_BASEPATH=/kibana
+      - SERVER_REWRITEBASEPATH=true
+      - SERVER_SSL_ENABLED=true
+      - SERVER_SSL_CERTIFICATE=/usr/share/kibana/config/certs/kibana/kibana.crt
+      - SERVER_SSL_KEY=/usr/share/kibana/config/certs/kibana/kibana.key
+      - XPACK_SECURITY_ENCRYPTIONKEY=${KIBANA_ENCRYPTION_KEY}
+      - XPACK_ENCRYPTEDSAVEDOBJECTS_ENCRYPTIONKEY=${KIBANA_ENCRYPTION_KEY}
+      - XPACK_REPORTING_ENCRYPTIONKEY=${KIBANA_ENCRYPTION_KEY}
+      - NODE_OPTIONS=--max-old-space-size=512
+    volumes:
+      - elk_certs:/usr/share/kibana/config/certs:ro
+      - kibana_data:/usr/share/kibana/data
+    networks:
+      - transcendence-net
+
+  logstash:
+    image: docker.elastic.co/logstash/logstash:${ELK_VERSION:-8.17.4}
+    container_name: logstash
+    restart: unless-stopped
+    depends_on:
+      elk-init-kibana:
+        condition: service_completed_successfully
+    environment:
+      - "LS_JAVA_OPTS=-Xms512m -Xmx512m"
+      - ELASTIC_PW=${ELASTIC_PW}
+    volumes:
+      - ./logstash/config/logstash.yml:/usr/share/logstash/config/logstash.yml:ro
+      - ./logstash/pipeline/logstash.conf:/usr/share/logstash/pipeline/logstash.conf:ro
+      - elk_certs:/usr/share/logstash/config/certs:ro
+    ports:
+      - "127.0.0.1:12201:12201/udp"
+    networks:
+      - transcendence-net
+
+  kibana-init:
+    image: docker.elastic.co/elasticsearch/elasticsearch:${ELK_VERSION:-8.17.4}
+    container_name: kibana-init
+    depends_on:
+      - kibana
+    environment:
+      - ELASTIC_PASSWORD=${ELASTIC_PW}
+    volumes:
+      - elk_certs:/usr/share/elasticsearch/config/certs:ro
+      - ./kibana/transcendence-dashboard.ndjson:/tmp/transcendence-dashboard.ndjson:ro
+    command: |
+      bash -ec '
+        echo "Waiting for Kibana..."
+        until curl -sS --cacert /usr/share/elasticsearch/config/certs/ca/ca.crt \
+          -u "elastic:${ELASTIC_PW}" \
+          "https://kibana:5601/kibana/api/status" | grep -q "\"level\":\"available\""; do
+          echo "Kibana not ready, retry in 5s..."
+          sleep 5
+        done
+
+        echo "Importing Kibana dashboard..."
+        curl -sS --fail --cacert /usr/share/elasticsearch/config/certs/ca/ca.crt \
+          -u "elastic:${ELASTIC_PW}" \
+          -X POST "https://kibana:5601/kibana/api/saved_objects/_import?overwrite=true" \
+          -H "kbn-xsrf: true" \
+          -F "file=@/tmp/transcendence-dashboard.ndjson"
+        echo ""
+        echo "Kibana dashboard import successfull."
+      '
+    networks:
+      - transcendence-net
+
+volumes:
+  elk_certs:
+  es_data:
+  kibana_data:

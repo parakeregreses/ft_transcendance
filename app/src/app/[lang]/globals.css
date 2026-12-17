@@ -1,0 +1,27 @@
+@import "tailwindcss";
+
+
+/* adding "--color-" prefix is required for tailwind to consider those as colors */
+@theme { 
+  --color-dark-blue: #3f48cc;
+  --color-yellow: #fff200;
+  --color-white: #ffffff;
+  --color-gold: #ffc90e;
+  --color-dark-green: #2f7343;
+  --color-green: #c9fa03;
+  --color-purple: #7b377c;
+  --color-lavender: #c8bfe7;
+  --color-pink: #ffaec9;
+  --color-turquoise: #99d9ea;
+  --color-light-turquoise: #d7f2f9;
+  --color-red: #af0e14;
+  --color-brown: #b97a57;
+}
+
+@theme inline {
+  --font-sans: var(--font-comic);
+}
+
+html[lang="ur"] {
+  font-family: var(--font-urdu), var(--font-sans);
+}

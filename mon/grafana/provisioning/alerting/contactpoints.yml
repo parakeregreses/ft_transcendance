@@ -1,0 +1,11 @@
+apiVersion: 1
+
+contactPoints:
+  - orgId: 1
+    name: mailpit-alerts
+    receivers:
+      - uid: mailpit-receiver
+        type: email
+        settings:
+          addresses: admin@transcendence.42.fr
+          singleEmail: true
